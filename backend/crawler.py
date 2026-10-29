@@ -9,6 +9,7 @@ Strategi:
 """
 import asyncio
 import logging
+import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +32,20 @@ _stop_flags:    dict[str, bool]         = {}
 _stop_reasons:  dict[str, str]          = {}   # job_key -> "paused" | "replaced" | ...
 _progress:      dict[str, dict]         = {}
 _chunk_cursor:  dict[str, int]          = {}   # auto-chain: next unclaimed number per region
+
+# Pesan adapter yang berarti "plat memang tidak ada" (bukan error server)
+NOT_FOUND_MARKERS = ("tidak ditemukan",)
+
+# Kalau server Samsat error/down: coba ulang plat yang sama dengan backoff (detik)
+SOURCE_RETRY_MIN = 30
+SOURCE_RETRY_MAX = 900
+
+# Batas panjang suffix per region, e.g. "jateng:2" → Jateng hanya suffix 2 huruf
+# (data: dari 81 rb kendaraan Jateng, cuma 4 yang suffix 3 huruf)
+MAX_SUFFIX_LEN: dict[str, int] = {
+    r.strip(): int(n)
+    for r, _, n in (p.partition(":") for p in os.getenv("CRAWL_MAX_SUFFIX_LEN", "jateng:2").split(",") if ":" in p)
+}
 
 
 def _friendly_name(region: str, lo: int | None = None, hi: int | None = None) -> str:
@@ -108,6 +123,17 @@ async def _run(region: str, delay: float, mode: str,
                 log.info(f"[{region}/{prefix}] Targeted mode: {suffixes}")
             else:
                 suffixes = generate_smart_suffixes(region, prefix)
+                limit = MAX_SUFFIX_LEN.get(region)
+                if limit:
+                    if (prefix == resume_prefix and resume_suffix
+                            and len(resume_suffix) > limit and resume_suffix in suffixes):
+                        # Checkpoint ada di suffix yang sekarang dibuang: lanjut dari
+                        # suffix pendek berikutnya SETELAH posisi itu (urutan asli).
+                        after = suffixes[suffixes.index(resume_suffix) + 1:]
+                        suffixes = [s for s in after if len(s) <= limit]
+                        resume_suffix, resume_num = None, 0
+                    else:
+                        suffixes = [s for s in suffixes if len(s) <= limit]
                 log.info(f"[{region}/{prefix}] Smart mode: {len(suffixes):,} suffixes")
 
             on_resume_prefix = (prefix == resume_prefix)
@@ -143,14 +169,32 @@ async def _run(region: str, delay: float, mode: str,
                         return
 
                     plate = f"{prefix}{num}{suffix}"
-                    hit, needs_relogin = await _try(adapter, plate)
+                    hit, needs_relogin, source_error = await _try(adapter, plate)
+
+                    # Server Samsat error/down → jangan anggap kosong. Tunggu, lalu coba
+                    # plat yang SAMA lagi (backoff naik sampai SOURCE_RETRY_MAX).
+                    backoff = SOURCE_RETRY_MIN
+                    while source_error:
+                        log.warning(f"[{job_key}] Sumber error di {plate}: {source_error[:120]} "
+                                    f"— coba lagi dalam {backoff}s")
+                        await _checkpoint(job_key, f"{prefix}{num - 1}{suffix}", tried, found,
+                                          f"sumber down, retry {backoff}s")
+                        _progress[job_key]["source_error"] = source_error[:200]
+                        if await _wait_or_stop(backoff, job_key):
+                            reason = _stop_reasons.get(job_key, "paused")
+                            await _checkpoint(job_key, f"{prefix}{num - 1}{suffix}", tried, found, reason)
+                            log.info(f"[{job_key}] Stopped ({reason}) while waiting for source at {plate}")
+                            return
+                        backoff = min(backoff * 2, SOURCE_RETRY_MAX)
+                        hit, needs_relogin, source_error = await _try(adapter, plate)
+                    _progress.get(job_key, {}).pop("source_error", None)
 
                     # Token Jakarta expired → refresh dan coba lagi
                     if needs_relogin and region == "jakarta":
                         log.warning("[jakarta] Token expired saat crawl — mencoba refresh...")
                         refreshed = await _refresh_jakarta_token()
                         if refreshed:
-                            hit, needs_relogin = await _try(adapter, plate)
+                            hit, needs_relogin, _ = await _try(adapter, plate)
                         if needs_relogin or not refreshed:
                             await _checkpoint(job_key, plate, tried, found, "token expired")
                             log.error("[jakarta] Tidak bisa refresh token. Crawl dihentikan.")
@@ -219,19 +263,35 @@ async def _run(region: str, delay: float, mode: str,
 async def _try(adapter, plate: str) -> tuple:
     """
     Coba satu plat.
-    Return (VehicleInfo, needs_relogin) — VehicleInfo None jika tidak ditemukan.
+    Return (VehicleInfo, needs_relogin, source_error).
+    - VehicleInfo None + source_error None  → plat memang tidak ditemukan
+    - source_error terisi → server Samsat error/timeout/down; plat ini BELUM dicek
+      dan harus dicoba ulang, jangan dihitung sebagai kosong.
     """
     try:
         info = await adapter.fetch(plate)
-        if getattr(info, "needs_relogin", False):
-            return None, True
-        if info.merk or info.model:
-            return info, False
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        log.debug(f"  ✗ {plate}: {e}")
-    return None, False
+        return None, False, f"{type(e).__name__}: {e}"
+    if getattr(info, "needs_relogin", False):
+        return None, True, None
+    if info.merk or info.model:
+        return info, False, None
+    errors = [str(e) for e in (getattr(info, "errors", None) or [])]
+    if errors and not any(m in e.lower() for e in errors for m in NOT_FOUND_MARKERS):
+        return None, False, errors[0][:200]
+    return None, False, None
+
+
+async def _wait_or_stop(seconds: float, job_key: str) -> bool:
+    """Tidur sampai `seconds`, tapi berhenti lebih cepat kalau job di-stop. True = di-stop."""
+    end = asyncio.get_event_loop().time() + seconds
+    while asyncio.get_event_loop().time() < end:
+        if _stop_flags.get(job_key):
+            return True
+        await asyncio.sleep(min(5, end - asyncio.get_event_loop().time()))
+    return bool(_stop_flags.get(job_key))
 
 
 async def _refresh_jakarta_token() -> bool:
