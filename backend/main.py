@@ -31,6 +31,10 @@ async def lifespan(app: FastAPI):
     await init_db()
     print("Cek Ranmor Indonesia API ready")
 
+    # Warm the stats cache in the background (full-table scans take ~20 s+)
+    import crud
+    crud._ensure_stats_refresh()
+
     # ── Auto-start crawler ───────────────────────────────────────────
     # Set env AUTO_CRAWL_REGIONS="jabar,jateng,diy,bali" untuk aktifkan
     auto_env = os.getenv("AUTO_CRAWL_REGIONS", "")

@@ -1,4 +1,6 @@
 """Database CRUD operations."""
+import asyncio
+import time
 from typing import Optional
 from sqlalchemy import select, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -127,8 +129,46 @@ async def search_vehicles(
     }
 
 
-async def get_db_stats(db: AsyncSession) -> dict:
-    total = await db.execute(select(func.count()).select_from(Vehicle))
+# Full-table aggregates take 20+ s once the vehicles table has millions of rows,
+# and the status page polls every 10 s. Serve a cached copy and refresh it in
+# the background (stale-while-revalidate) so requests never pile up.
+STATS_TTL = 300
+_stats_value: Optional[dict] = None
+_stats_at: float = 0.0
+_stats_task: Optional[asyncio.Task] = None
+
+
+async def _refresh_db_stats() -> dict:
+    global _stats_value, _stats_at
+    from database import AsyncSessionLocal
+    t0 = time.time()
+    async with AsyncSessionLocal() as s:
+        value = await _compute_db_stats(s)
+    _stats_value, _stats_at = value, time.time()
+    print(f"[stats] refreshed in {_stats_at - t0:.1f}s ({value['total_vehicles']} vehicles)")
+    return value
+
+
+def _ensure_stats_refresh() -> asyncio.Task:
+    global _stats_task
+    if _stats_task is None or _stats_task.done():
+        _stats_task = asyncio.create_task(_refresh_db_stats())
+        _stats_task.add_done_callback(
+            lambda t: t.cancelled() or t.exception() is None
+            or print(f"[stats] refresh failed: {t.exception()!r}"))
+    return _stats_task
+
+
+async def get_db_stats(db: Optional[AsyncSession] = None) -> dict:
+    """Cached DB stats. Only the very first call (before warm-up) waits."""
+    if time.time() - _stats_at >= STATS_TTL:
+        task = _ensure_stats_refresh()
+        if _stats_value is None:
+            return await asyncio.shield(task)
+    return _stats_value
+
+
+async def _compute_db_stats(db: AsyncSession) -> dict:
     by_region = await db.execute(
         select(Vehicle.region, Vehicle.region_name, func.count().label("count"))
         .group_by(Vehicle.region, Vehicle.region_name)
@@ -141,9 +181,11 @@ async def get_db_stats(db: AsyncSession) -> dict:
         .order_by(func.count().desc())
         .limit(20)
     )
+    regions = [{"region": r, "name": n, "count": c} for r, n, c in by_region]
     return {
-        "total_vehicles": total.scalar() or 0,
-        "by_region": [{"region": r, "name": n, "count": c} for r, n, c in by_region],
+        # Sum of the per-region counts: avoids a third full-table scan.
+        "total_vehicles": sum(r["count"] for r in regions),
+        "by_region": regions,
         "top_merks": [{"merk": m, "count": c} for m, c in by_merk],
     }
 
